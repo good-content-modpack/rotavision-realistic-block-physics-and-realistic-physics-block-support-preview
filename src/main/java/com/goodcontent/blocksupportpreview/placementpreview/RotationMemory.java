@@ -31,7 +31,7 @@ public final class RotationMemory {
         if (world != minecraft.level) {
             clear(); // Includes dimension changes; never persist across worlds or servers.
             world = minecraft.level;
-        } else if (rotatable(previousItem)) {
+        } else if (RotaVision.isEnabledFor(minecraft.player.getUUID()) && rotatable(previousItem)) {
             remember(id(previousItem), nativeIndex);
         }
         Item held = minecraft.player.getMainHandItem().getItem();

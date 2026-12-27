@@ -51,13 +51,15 @@ final class RbpSupportPreviewAdapter {
             if (handler == null || !(handler.getLevel() instanceof RBPLevel liveLevel)) {
                 return SupportPreviewVerdict.UNKNOWN;
             }
-            final OverlayLevel overlay = new OverlayLevel(liveLevel, proposal.states());
+            final OverlayLevel overlay = new OverlayLevel(level, liveLevel, proposal.states());
             final RBPLevel virtualLevel = new RBPLevel(level, overlay, liveLevel.physics());
+            boolean unmanaged = false;
 
             for (final Map.Entry<BlockPos, BlockState> entry : proposal.states().entrySet()) {
                 final RPBlockContext context = overlay.context(entry.getKey());
                 if (!context.hasBlockDefinition()) {
-                    return SupportPreviewVerdict.UNMANAGED;
+                    unmanaged = true;
+                    continue;
                 }
                 final AtomicBoolean crushed = new AtomicBoolean();
                 final ProcessedBlockOperation operation = virtualLevel.physics().physicsEngine().processBlock(
@@ -75,19 +77,21 @@ final class RbpSupportPreviewAdapter {
                     return SupportPreviewVerdict.WILL_FALL;
                 }
             }
-            return SupportPreviewVerdict.SUPPORTED;
+            return unmanaged ? SupportPreviewVerdict.UNMANAGED : SupportPreviewVerdict.SUPPORTED;
         } catch (final RuntimeException | LinkageError exception) {
             return SupportPreviewVerdict.UNKNOWN;
         }
     }
 
     static final class OverlayLevel implements RPLevelAccessor {
+        private final ServerLevel server;
         private final RBPLevel delegate;
         private final Map<BlockPos, BlockState> states;
         private final Map<ChunkPos, OverlayChunk> chunks = new HashMap<>();
         private final TaskManagerAccessor readOnlyTasks = new ReadOnlyTaskManager();
 
-        OverlayLevel(final RBPLevel delegate, final Map<BlockPos, BlockState> states) {
+        OverlayLevel(final ServerLevel server, final RBPLevel delegate, final Map<BlockPos, BlockState> states) {
+            this.server = server;
             this.delegate = delegate;
             this.states = Map.copyOf(states);
         }
@@ -109,18 +113,24 @@ final class RbpSupportPreviewAdapter {
         @Override
         public FluidState getFluidState(final BlockPos pos) {
             final BlockState state = states.get(pos);
-            return state == null ? delegate.getFluidState(pos) : state.getFluidState();
+            if (state != null) return state.getFluidState();
+            requireResident(new ChunkPos(pos));
+            return delegate.getFluidState(pos);
         }
 
         @Override
         public BlockState getBlockState(final BlockPos pos) {
             final BlockState state = states.get(pos);
-            return state == null ? delegate.getBlockState(pos) : state;
+            if (state != null) return state;
+            requireResident(new ChunkPos(pos));
+            return delegate.getBlockState(pos);
         }
 
         @Override
         public BlockEntity getBlockEntity(final BlockPos pos) {
-            return states.containsKey(pos) ? null : delegate.getBlockEntity(pos);
+            if (states.containsKey(pos)) return null;
+            requireResident(new ChunkPos(pos));
+            return delegate.getBlockEntity(pos);
         }
 
         @Override
@@ -130,11 +140,18 @@ final class RbpSupportPreviewAdapter {
 
         @Override
         public boolean chunkExists(final ChunkPos pos) {
-            return delegate.chunkExists(pos);
+            return server.getChunkSource().hasChunk(pos.x, pos.z) && delegate.chunkExists(pos);
+        }
+
+        private void requireResident(ChunkPos pos) {
+            if (!server.getChunkSource().hasChunk(pos.x, pos.z)) {
+                throw new IllegalStateException("Unloaded support-preview read");
+            }
         }
 
         @Override
         public RPChunkAccessor getChunk(final ChunkPos pos) {
+            requireResident(pos);
             return chunks.computeIfAbsent(pos, key -> new OverlayChunk(delegate.getChunk(key), this));
         }
 

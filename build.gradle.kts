@@ -26,6 +26,7 @@ repositories {
 minecraft {
     mappings("official", minecraftVersion)
     copyIdeResources = true
+    jarJar.enable()
     runs {
         configureEach {
             workingDirectory(project.file("run"))
@@ -62,8 +63,10 @@ dependencies {
 
 tasks.named<Jar>("jar") { finalizedBy("reobfJar") }
 val stageRuntimeJar by tasks.registering(Copy::class) {
-    dependsOn(tasks.named("reobfJar"))
-    from(layout.buildDirectory.file("reobfJar/output.jar"))
+    // The plain jar references MixinExtras but does not contain its Forge service jar.
+    dependsOn(tasks.named("reobfJarJar"))
+    mustRunAfter(tasks.named("reobfJar"))
+    from(layout.buildDirectory.file("reobfJarJar/output.jar"))
     into(layout.buildDirectory.dir("libs"))
     rename { "${base.archivesName.get()}-$version.jar" }
 }

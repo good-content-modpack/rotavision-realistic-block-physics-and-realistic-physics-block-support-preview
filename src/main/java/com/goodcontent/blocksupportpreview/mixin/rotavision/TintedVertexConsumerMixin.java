@@ -19,7 +19,7 @@ public abstract class TintedVertexConsumerMixin {
     @Shadow(remap = false) @Final @Mutable private int b;
     @Shadow(remap = false) @Final @Mutable private int a;
 
-    @Inject(method = "<init>(Lcom/mojang/blaze3d/vertex/VertexConsumer;IIII)V", at = @At("TAIL"),
+    @Inject(method = "<init>(Lcom/mojang/blaze3d/vertex/VertexConsumer;IIII)V", at = @At("RETURN"),
             require = 1, allow = 1, remap = false)
     private void betterContentFixes$applyStructuralTint(
             final VertexConsumer parent, final int red, final int green, final int blue, final int alpha,

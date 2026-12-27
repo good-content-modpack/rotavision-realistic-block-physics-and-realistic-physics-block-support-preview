@@ -46,13 +46,14 @@ public final class PlacementLegality {
     }
 
     public static boolean knownProhibited(Level level, Player player, ItemStack stack,
-            BlockPlaceContext context, BlockState proposed) {
+            BlockPos clicked, BlockPlaceContext context, BlockState proposed) {
         if (proposed == null || level == null || player == null || stack.isEmpty()) return false;
         BlockPos target = context.getClickedPos();
-        if (!level.hasChunkAt(target)) return false; // Unknown must not load chunks.
+        if (level.isOutsideBuildHeight(target) || !level.getWorldBorder().isWithinBounds(target)) return true;
+        if (!PreviewHit.neighborhoodLoaded(target, level::hasChunkAt)) return false; // Unknown must not load chunks.
         try {
             return !context.canPlace()
-                || !level.mayInteract(player, target)
+                || !level.mayInteract(player, clicked)
                 || !player.mayUseItemAt(target, context.getClickedFace(), stack)
                 || plantingProhibited(stack)
                 || !proposed.canSurvive(level, target);

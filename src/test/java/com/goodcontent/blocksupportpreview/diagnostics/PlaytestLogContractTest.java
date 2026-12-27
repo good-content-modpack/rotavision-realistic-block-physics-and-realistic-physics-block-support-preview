@@ -4,6 +4,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** The same pure contract runs in each owning repository and can run via main without Minecraft. */
@@ -96,20 +99,84 @@ public final class PlaytestLogContractTest {
     }
     @Test public void concurrentProducersShareOneBudget() throws Exception {
         Capture sink = new Capture(); PlaytestLog log = new PlaytestLog("test_mod", sink, () -> 0L, new Properties());
-        List<Thread> threads = new ArrayList<>();
-        for (int i = 0; i < 8; i++) threads.add(new Thread(() -> {
+        List<Runnable> workers = new ArrayList<>();
+        for (int i = 0; i < 8; i++) workers.add(() -> {
             for (int j = 0; j < 100; j++) log.event("action", "concurrent", "server", "observed", "test", () -> "");
-        }));
-        for (Thread thread : threads) thread.start(); for (Thread thread : threads) thread.join();
+        });
+        runWorkers(workers);
         check(sink.messages.size() == 20, "concurrent producers bypassed global bucket");
         log.reset("server");
         check(sink.messages.stream().anyMatch(s -> s.contains("attempted=800") && s.contains("suppressed=780")), "concurrent accounting lost");
+    }
+    @Test public void logicalSidesRetainSeparateAccountingAndOneBudget() throws Exception {
+        Capture sink = new Capture(); AtomicLong now = new AtomicLong();
+        PlaytestLog log = new PlaytestLog("test_mod", sink, now::get, new Properties());
+        runWorkers(List.of(() -> {
+            for (int i = 0; i < 50; i++) log.event("action", "client_only", "client", "observed", "test", () -> "");
+        }, () -> {
+            for (int i = 0; i < 40; i++) log.event("action", "server_only", "server", "observed", "test", () -> "");
+        }));
+        check(sink.messages.size() == 20, "sides bypassed shared emission budget");
+        log.reset("client");
+        check(log.aggregationKeys() == 1, "client teardown discarded server reasons");
+        String clientSummary = sink.messages.get(20);
+        check(clientSummary.contains("side=client") && clientSummary.contains("attempted=50")
+                && !clientSummary.contains("server_only"), "client summary misattributes server reasons");
+        now.set(30_000_000_000L); log.summary("server");
+        String serverSummary = sink.messages.get(21);
+        check(serverSummary.contains("side=server") && serverSummary.contains("attempted=40")
+                && !serverSummary.contains("client_only"), "server summary missing or misattributed");
+    }
+    @Test public void failingSummarySinkDoesNotRetryTheSameWindow() {
+        AtomicLong now = new AtomicLong(), attempts = new AtomicLong(); Capture capture = new Capture();
+        PlaytestLog.Sink sink = new PlaytestLog.Sink() {
+            public boolean enabled(String category, String level) { return true; }
+            public void write(String category, String level, String message) {
+                if (category.equals("summary") && attempts.incrementAndGet() == 1) throw new IllegalStateException("sink down");
+                capture.write(category, level, message);
+            }
+        };
+        PlaytestLog log = new PlaytestLog("test_mod", sink, now::get, new Properties());
+        log.event("action", "old", "server", "observed", "test", () -> "");
+        now.set(30_000_000_000L); log.summary("server");
+        check(log.aggregationKeys() == 0, "failed window did not retire");
+        log.event("action", "new", "server", "observed", "test", () -> "");
+        for (int i = 0; i < 100; i++) log.summary("server");
+        check(attempts.get() == 1, "failed window retried per tick");
+        now.set(60_000_000_000L); log.summary("server");
+        String recovered = capture.messages.get(2);
+        check(attempts.get() == 2 && recovered.contains("attempted=1") && recovered.contains("count.action.new:test=1")
+                && !recovered.contains("count.action.old"), "recovered window must contain only new events");
+    }
+    private static void runWorkers(List<Runnable> workers) throws Exception {
+        var pool = Executors.newFixedThreadPool(workers.size(), task -> {
+            var worker = new Thread(task, "playtest-log-unit");
+            worker.setDaemon(true);
+            return worker;
+        });
+        try {
+            for (var outcome : pool.invokeAll(workers.stream().map(Executors::callable).toList(), 5, TimeUnit.SECONDS)) outcome.get();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+    @Test public void workerFailureIsVisibleEvenAfterProducingItsExpectedCount() throws Exception {
+        var failure = new AssertionError("intentional worker failure after completing its work");
+        var counted = new AtomicLong();
+        try {
+            runWorkers(List.of(() -> { counted.incrementAndGet(); throw failure; }));
+            throw new AssertionError("worker exception escaped the test harness unnoticed");
+        } catch (ExecutionException expected) {
+            check(counted.get() == 1 && expected.getCause() == failure, "the correct count must not hide a worker failure");
+        }
     }
     public static void main(String[] args) throws Exception {
         PlaytestLogContractTest tests = new PlaytestLogContractTest();
         tests.disabledIsLazyAndStatusIsExplicit(); tests.globalBudgetSummariesAndTeardownDoNotRearmAllowance();
         tests.boundedCardinalityEscapingAndLength(); tests.traceRequiresValidMatchingFocusAndExpiresWithoutRearming();
         tests.concurrentProducersShareOneBudget(); tests.sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata();
-        System.out.println("PlaytestLog contract: 6 cases passed");
+        tests.logicalSidesRetainSeparateAccountingAndOneBudget(); tests.failingSummarySinkDoesNotRetryTheSameWindow();
+        tests.workerFailureIsVisibleEvenAfterProducingItsExpectedCount();
+        System.out.println("PlaytestLog contract: 9 cases passed");
     }
 }

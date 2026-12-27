@@ -19,13 +19,12 @@ import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
-import net.minecraft.world.phys.Vec3;
 import net.sharpesthead.rotavision.PlacementHandler;
 import net.sharpesthead.rotavision.RotaVision;
 import net.sharpesthead.rotavision.RotationUtils;
 
 final class SupportPreviewServer {
-    private static final double MAX_DISTANCE_SQUARED = 8.0 * 8.0;
+    private static final double MAX_PREVIEW_REACH = 8.0;
 
     private SupportPreviewServer() {
     }
@@ -40,12 +39,11 @@ final class SupportPreviewServer {
             outcome(player, request, "unknown", reconstruction.reason());
             return unknown(request.sequence(), request.blockHitResult().getBlockPos());
         }
-        final ItemStack held = player.getItemInHand(request.hand());
-        final BlockPlaceContext context = new BlockPlaceContext(player, request.hand(), held, request.blockHitResult());
-        // Read-only vanilla admission predicates precede advisory physics; the actual
-        // placement path and any modded event cancellations remain server-authoritative.
-        final boolean prohibited = PlacementLegality.knownProhibited(player.serverLevel(), player, held,
-                context, proposal.primaryState());
+        // Use the exact context already admitted and reconstructed; don't read the world twice.
+        final BlockPlaceContext context = reconstruction.context();
+        final boolean prohibited = PlacementLegality.knownProhibited(player.serverLevel(), player, context.getItemInHand(),
+                request.blockHitResult().getBlockPos(), context, proposal.primaryState())
+                || blockedBedCompanion(player, proposal, context);
         final SupportPreviewVerdict verdict = prohibited ? SupportPreviewVerdict.PROHIBITED
                 : SupportPreviewVersions.physicsSupported()
                     ? RbpSupportPreviewAdapter.evaluate(player.serverLevel(), proposal)
@@ -81,35 +79,39 @@ final class SupportPreviewServer {
     }
 
     /** Reasons describe existing advisory decisions, not placement admission or world mutation. */
-    private record Reconstruction(PlacementProposal proposal, String reason) {}
+    private record Reconstruction(PlacementProposal proposal, BlockPlaceContext context, String reason) {
+        Reconstruction(String rejection) { this(null, null, rejection); }
+    }
 
     private static Reconstruction reconstructResult(
             final ServerPlayer player,
             final SupportPreviewRequest request
     ) {
         if (!SupportPreviewVersions.rotaVisionSupported() || !RotaVision.isEnabledFor(player.getUUID())) {
-            return new Reconstruction(null, "rotavision_unavailable_or_disabled");
+            return new Reconstruction("rotavision_unavailable_or_disabled");
         }
-        final Vec3 eye = player.getEyePosition();
-        if (eye.distanceToSqr(request.blockHitResult().getLocation()) > MAX_DISTANCE_SQUARED) {
-            return new Reconstruction(null, "distance");
+        var hit = request.blockHitResult();
+        if (!PreviewHit.valid(hit, player.getEyePosition(), Math.min(player.getBlockReach(), MAX_PREVIEW_REACH))) {
+            return new Reconstruction("invalid_hit_or_reach");
         }
         final ItemStack stack = player.getItemInHand(request.hand());
         if (!(stack.getItem() instanceof BlockItem blockItem)) {
-            return new Reconstruction(null, "not_block_item");
+            return new Reconstruction("not_block_item");
         }
+        var level = player.serverLevel();
+        if (!level.hasChunkAt(hit.getBlockPos())) return new Reconstruction("clicked_chunk_unloaded");
         final BlockPlaceContext context = new BlockPlaceContext(
                 player,
                 request.hand(),
                 stack,
                 request.blockHitResult());
         final BlockPos target = context.getClickedPos();
-        if (!player.serverLevel().hasChunkAt(target)) {
-            return new Reconstruction(null, "target_unloaded");
+        if (!PreviewHit.neighborhoodLoaded(target, level::hasChunkAt)) {
+            return new Reconstruction("placement_neighborhood_unloaded");
         }
         BlockState state = blockItem.getBlock().getStateForPlacement(context);
         if (state == null) {
-            return new Reconstruction(null, "no_placement_state");
+            return new Reconstruction("no_placement_state");
         }
         if (state.hasProperty(ChestBlock.TYPE)) {
             state = state.setValue(ChestBlock.TYPE, ChestType.SINGLE);
@@ -120,10 +122,18 @@ final class SupportPreviewServer {
         }
 
         final Map<BlockPos, BlockState> states = modelStates(blockItem, state, target);
-        if (states == null || states.keySet().stream().anyMatch(pos -> !player.serverLevel().hasChunkAt(pos))) {
-            return new Reconstruction(null, "unmodeled_or_unloaded_multiblock");
+        if (states == null || states.keySet().stream().anyMatch(pos -> !PreviewHit.neighborhoodLoaded(pos, level::hasChunkAt))) {
+            return new Reconstruction("unmodeled_or_unloaded_multiblock");
         }
-        return new Reconstruction(new PlacementProposal(target.immutable(), state, states), "reconstructed");
+        return new Reconstruction(new PlacementProposal(target.immutable(), state, states), context, "reconstructed");
+    }
+
+    private static boolean blockedBedCompanion(ServerPlayer player, PlacementProposal proposal, BlockPlaceContext context) {
+        if (!(proposal.primaryState().getBlock() instanceof BedBlock)) return false;
+        var level = player.serverLevel();
+        return proposal.states().keySet().stream().filter(pos -> !pos.equals(proposal.targetPos()))
+                .anyMatch(pos -> level.isOutsideBuildHeight(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                        || !level.getBlockState(pos).canBeReplaced(context));
     }
 
     static Map<BlockPos, BlockState> modelStates(

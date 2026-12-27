@@ -21,6 +21,7 @@ final class PlacementPreviewCacheTest {
         cache.observe("same", BlockPos.ZERO, 4, 249, sent::add);
         cache.observe("same", BlockPos.ZERO, 4, 499, sent::add);
         assertEquals(List.of(0), sent);
+        assertTrue(cache.accept(new SupportPreviewResponse(0, BlockPos.ZERO, 4, SupportPreviewVerdict.SUPPORTED), 499));
         cache.observe("same", BlockPos.ZERO, 4, 500, sent::add);
         assertEquals(List.of(0, 1), sent);
     }
@@ -43,12 +44,14 @@ final class PlacementPreviewCacheTest {
         final List<Integer> sent = new ArrayList<>();
         final BlockPos target = new BlockPos(2, 3, 4);
         cache.observe("a", target, 7, 0, sent::add);
+        assertTrue(cache.accept(new SupportPreviewResponse(0, target, 7, SupportPreviewVerdict.UNKNOWN), 50));
         cache.observe("a", target, 7, 500, sent::add);
 
         assertFalse(cache.accept(new SupportPreviewResponse(0, target, 7, SupportPreviewVerdict.WILL_FALL), 510));
         assertFalse(cache.accept(new SupportPreviewResponse(1, target.above(), 7, SupportPreviewVerdict.WILL_FALL), 510));
         assertFalse(cache.accept(new SupportPreviewResponse(1, target, 8, SupportPreviewVerdict.WILL_FALL), 510));
         assertTrue(cache.accept(new SupportPreviewResponse(1, target, 7, SupportPreviewVerdict.SUPPORTED), 510));
+        cache.observe("a", target, 7, 750, sent::add);
         assertEquals(SupportPreviewVerdict.SUPPORTED, cache.verdict(1_260));
         assertEquals(SupportPreviewVerdict.UNKNOWN, cache.verdict(1_261));
     }
@@ -83,10 +86,52 @@ final class PlacementPreviewCacheTest {
     }
 
     @Test
+    void steadyLatencyBeyondRefreshDoesNotSupersedeTheOutstandingReply() {
+        final PlacementPreviewCache<String> cache = new PlacementPreviewCache<>();
+        final List<Integer> sent = new ArrayList<>();
+        cache.observe("a", BlockPos.ZERO, 4, 0, sent::add);
+        cache.observe("a", BlockPos.ZERO, 4, 500, sent::add);
+        assertEquals(List.of(0), sent);
+        assertTrue(cache.accept(new SupportPreviewResponse(0, BlockPos.ZERO, 4, SupportPreviewVerdict.SUPPORTED), 600));
+        cache.observe("a", BlockPos.ZERO, 4, 600, sent::add);
+        assertEquals(List.of(0, 1), sent);
+        cache.observe("a", BlockPos.ZERO, 4, 1_100, sent::add);
+        assertEquals(List.of(0, 1), sent);
+        assertTrue(cache.accept(new SupportPreviewResponse(1, BlockPos.ZERO, 4, SupportPreviewVerdict.SUPPORTED), 1_200));
+        assertEquals(SupportPreviewVerdict.SUPPORTED, cache.verdict(1_200));
+    }
+
+    @Test
+    void delayedResponseCannotReviveAnInactiveTarget() {
+        final PlacementPreviewCache<String> cache = new PlacementPreviewCache<>();
+        final List<Integer> sent = new ArrayList<>();
+        cache.observe("a", BlockPos.ZERO, 4, 0, sent::add);
+        assertFalse(cache.accept(new SupportPreviewResponse(0, BlockPos.ZERO, 4, SupportPreviewVerdict.PROHIBITED), 751));
+        assertEquals(SupportPreviewVerdict.UNKNOWN, cache.verdict(751));
+        cache.observe("a", BlockPos.ZERO, 4, 751, sent::add);
+        assertEquals(List.of(0, 1), sent);
+    }
+
+    @Test
+    void invalidatingAProhibitedTargetDoesNotResetTheSendInterval() {
+        final PlacementPreviewCache<String> cache = new PlacementPreviewCache<>();
+        final List<Integer> sent = new ArrayList<>();
+        cache.observe("a", BlockPos.ZERO, 4, 0, sent::add);
+        cache.invalidateTarget();
+        cache.observe("b", BlockPos.ZERO, 4, 100, sent::add);
+        assertFalse(cache.accept(new SupportPreviewResponse(0, BlockPos.ZERO, 4, SupportPreviewVerdict.PROHIBITED), 101));
+        assertEquals(List.of(0), sent);
+        cache.observe("b", BlockPos.ZERO, 4, 250, sent::add);
+        assertEquals(List.of(0, 1), sent);
+    }
+
+    @Test
     void keyChangeInvalidatesAnOtherwiseMatchingLateResponse() {
         final PlacementPreviewCache<String> cache = new PlacementPreviewCache<>();
         final List<Integer> sent = new ArrayList<>();
         cache.observe("item-a", BlockPos.ZERO, 9, 0, sent::add);
+        assertTrue(cache.accept(new SupportPreviewResponse(0, BlockPos.ZERO, 9, SupportPreviewVerdict.PROHIBITED), 20));
+        assertEquals(SupportPreviewVerdict.PROHIBITED, cache.verdict(20));
         cache.observe("item-b", BlockPos.ZERO, 9, 100, sent::add);
         assertFalse(cache.accept(new SupportPreviewResponse(0, BlockPos.ZERO, 9, SupportPreviewVerdict.SUPPORTED), 110));
         assertEquals(SupportPreviewVerdict.UNKNOWN, cache.verdict(110));

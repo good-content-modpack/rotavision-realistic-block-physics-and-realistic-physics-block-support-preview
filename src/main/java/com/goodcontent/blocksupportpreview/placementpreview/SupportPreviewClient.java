@@ -49,12 +49,17 @@ public final class SupportPreviewClient {
         if (minecraft.player == null || minecraft.level == null) {
             return;
         }
+        if (!minecraft.level.hasChunkAt(hit.getBlockPos())) {
+            CACHE.invalidateTarget();
+            renderProhibited = false;
+            return;
+        }
         final ItemStack stack = minecraft.player.getItemInHand(hand);
         final BlockPlaceContext context = new BlockPlaceContext(new UseOnContext(minecraft.player, hand, hit));
         renderProhibited = PlacementLegality.knownProhibited(minecraft.level, minecraft.player, stack,
-                context, proposedState);
+                hit.getBlockPos(), context, proposedState);
         if (renderProhibited) {
-            CACHE.clear();
+            CACHE.invalidateTarget();
             return;
         }
         final BlockPos target = context.getClickedPos();

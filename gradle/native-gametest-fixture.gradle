@@ -19,15 +19,14 @@ def ensureNativeProperties = { File directory ->
         // Preserve original effective settings and exact bytes.
     }
 }
+def parseNativeLog = new GroovyShell().evaluate(file('gradle/native-gametest-log.groovy'))
 def validateNativeLog = { File log, int required ->
     if (!log.isFile()) throw new GradleException("Missing current native log: ${log}")
-    def text = log.getText('UTF-8')
-    def errors = text.readLines().findAll { (it =~ /^(?:\[[^\]\r\n]+\]\s+)?\[(?:[^\]\r\n]+\/)?(?:ERROR|FATAL)\](?:\s|$)/) || it.contains('Mixin apply failed') }
-    if (errors) throw new GradleException("Native failed-operation/ERROR/FATAL: ${errors.take(8)}")
-    def complete = (text =~ /(?m)^.*\[[^\]\r\n]*GameTestServer[^\]\r\n]*\]: =+ ([0-9]+) GAME TESTS COMPLETE =+\s*$/).collect { it[1].toInteger() }
-    def passed = (text =~ /(?m)^.*\[[^\]\r\n]*GameTestServer[^\]\r\n]*\]: All ([0-9]+) required tests passed :\)\s*$/).collect { it[1].toInteger() }
-    if (complete != [required] || passed != [required])
-        throw new GradleException("Incomplete native profile: expected=${required}; completed=${complete}; passed=${passed}")
+    try {
+        parseNativeLog(log.getText('UTF-8'), required)
+    } catch (IllegalArgumentException failure) {
+        throw new GradleException("${log}: ${failure.message}", failure)
+    }
 }
 
 tasks.named('syncGameTestStructures').configure { into(new File(nativeDirectory, 'gameteststructures')) }
