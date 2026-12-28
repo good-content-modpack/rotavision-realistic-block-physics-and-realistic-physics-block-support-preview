@@ -36,6 +36,10 @@ final class RbpSupportPreviewAdapter {
     private static final BlockProcessingOptions OPTIONS =
             new BlockProcessingOptions(BlockProcessingDetail.NORMAL);
 
+    private static final PreviewFailureReporter FAILURES = new PreviewFailureReporter(failure ->
+        org.slf4j.LoggerFactory.getLogger("bc.playtest.blocksupportpreview.support")
+            .warn("Physics support preview adapter failed; returning UNKNOWN", failure));
+
     private RbpSupportPreviewAdapter() {
     }
 
@@ -79,6 +83,7 @@ final class RbpSupportPreviewAdapter {
             }
             return unmanaged ? SupportPreviewVerdict.UNMANAGED : SupportPreviewVerdict.SUPPORTED;
         } catch (final RuntimeException | LinkageError exception) {
+            FAILURES.report(exception);
             return SupportPreviewVerdict.UNKNOWN;
         }
     }

@@ -56,7 +56,7 @@ public final class PlacementLegality {
                 || !level.mayInteract(player, clicked)
                 || !player.mayUseItemAt(target, context.getClickedFace(), stack)
                 || plantingProhibited(stack)
-                || !proposed.canSurvive(level, target);
+                || new PreviewSurvivalView(level, target).rejects(view -> proposed.canSurvive(view, target));
         } catch (RuntimeException | LinkageError unknown) {
             // A modded predicate may be dynamic; fail open rather than making up a ban.
             return false;

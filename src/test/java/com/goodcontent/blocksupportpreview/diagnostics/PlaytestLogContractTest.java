@@ -56,6 +56,49 @@ public final class PlaytestLogContractTest {
         String bounded = sink.messages.get(sink.messages.size() - 1);
         check(bounded.substring(bounded.indexOf("BC_PLAYTEST")).length() <= 2048, "record too long");
         check(bounded.contains("truncated=true"), "truncation not reported");
+        log.event("action", "quoted", "server", "observed", "test", () ->
+            PlaytestLog.fields("kept", "a \"b\" \\ 🐈", "dropped", "a \"\\🐈".repeat(900)));
+        String quoted = sink.messages.get(sink.messages.size() - 1);
+        check(quoted.endsWith(PlaytestLog.fields("kept", "a \"b\" \\ 🐈", "truncated", true)),
+            "oversized quoted field must be dropped whole, with a separately parseable marker");
+    }
+    @Test public void reasonTuplesPreserveDelimitersAndLossyIdentifiers() {
+        Capture sink = new Capture();
+        PlaytestLog log = new PlaytestLog("test_mod", sink, () -> 0L, new Properties());
+        log.event("a.b", "c", "server", "observed", "d", () -> "");
+        log.event("a", "b.c", "server", "observed", "d", () -> "");
+        String longPrefix = "x".repeat(90);
+        log.event(longPrefix + "a".repeat(20), "c", "server", "observed", "d", () -> "");
+        for (int i = 0; i < 2; i++) log.event(longPrefix + "a".repeat(19) + "b", "c", "server", "observed", "d", () -> "");
+        log.event("a?", "c", "server", "observed", "d", () -> "");
+        log.event("a_", "c", "server", "observed", "d", () -> "");
+        check(log.aggregationKeys() == 6, "summary merged different tuples");
+        log.reset("server");
+        String summary = sink.messages.get(sink.messages.size() - 1);
+        check(summary.contains("category.0=a.b event.0=c reason.0=d count.0=1")
+            && summary.contains("category.1=a event.1=b.c reason.1=d count.1=1")
+            && summary.contains("count.2=1") && summary.contains("count.3=2")
+            && summary.contains("count.4=1") && summary.contains("count.5=1"), "distinct summary rows not serialized");
+    }
+    @Test public void matchingTraceWinsTheRefillAgainstOtherDebugRequests() {
+        Capture sink = new Capture(); AtomicLong now = new AtomicLong();
+        Properties props = new Properties();
+        props.setProperty("bc.playtest.trace.test_mod.dimension", "minecraft:overworld");
+        props.setProperty("bc.playtest.trace.test_mod.pos", "1,2,3");
+        PlaytestLog log = new PlaytestLog("test_mod", sink, now::get, props);
+        var focus = new PlaytestLog.Context("server", "minecraft:overworld", 4, "", "1,2,3");
+        for (int i = 0; i < 20; i++) log.event("support", "other", "server", "observed", "test", () -> "");
+        sink.trace = true;
+        log.trace("support", "empty", focus, "observed", "test", () -> { throw new AssertionError("empty bucket"); });
+        now.set(60_000_000_000L); // attempts without a token must not start the trace lease
+        for (int i = 0; i < 20; i++) log.event("support", "other", "server", "observed", "test", () -> "");
+        for (int i = 0; i < 4; i++) {
+            log.event("support", "other", "server", "observed", "test", () -> { throw new AssertionError("reserved token spent by debug"); });
+            log.trace("support", "focused", focus, "observed", "test", () -> "");
+            now.addAndGet(500_000_000L);
+        }
+        check(sink.messages.stream().filter(s -> s.startsWith("TRACE ") && s.contains("event=focused")).count() == 4,
+            "requests drained the focused TRACE allotment");
     }
     @Test public void traceRequiresValidMatchingFocusAndExpiresWithoutRearming() {
         Capture sink = new Capture(); sink.trace = true;
@@ -145,8 +188,8 @@ public final class PlaytestLogContractTest {
         check(attempts.get() == 1, "failed window retried per tick");
         now.set(60_000_000_000L); log.summary("server");
         String recovered = capture.messages.get(2);
-        check(attempts.get() == 2 && recovered.contains("attempted=1") && recovered.contains("count.action.new:test=1")
-                && !recovered.contains("count.action.old"), "recovered window must contain only new events");
+        check(attempts.get() == 2 && recovered.contains("attempted=1") && recovered.contains("category.0=action event.0=new reason.0=test count.0=1")
+                && !recovered.contains("event.0=old"), "recovered window must contain only new events");
     }
     private static void runWorkers(List<Runnable> workers) throws Exception {
         var pool = Executors.newFixedThreadPool(workers.size(), task -> {
@@ -177,6 +220,7 @@ public final class PlaytestLogContractTest {
         tests.concurrentProducersShareOneBudget(); tests.sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata();
         tests.logicalSidesRetainSeparateAccountingAndOneBudget(); tests.failingSummarySinkDoesNotRetryTheSameWindow();
         tests.workerFailureIsVisibleEvenAfterProducingItsExpectedCount();
-        System.out.println("PlaytestLog contract: 9 cases passed");
+        tests.reasonTuplesPreserveDelimitersAndLossyIdentifiers(); tests.matchingTraceWinsTheRefillAgainstOtherDebugRequests();
+        System.out.println("PlaytestLog contract: 11 cases passed");
     }
 }

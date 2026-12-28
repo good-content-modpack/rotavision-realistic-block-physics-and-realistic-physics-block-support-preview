@@ -6,7 +6,11 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -53,8 +57,9 @@ public final class PlaytestLog {
     private final LongSupplier clock;
     private final String focusDimension, focusSubject, focusPos;
     private final boolean validFocus;
+    private record Reason(String category, String event, String reason) {}
     private static final class Window {
-        private Map<String, Long> reasons = new LinkedHashMap<>();
+        private Map<Reason, Long> reasons = new LinkedHashMap<>();
         private long start, attempted, emitted, suppressed, overflow;
         private Window(long start) { this.start = start; }
     }
@@ -164,8 +169,7 @@ public final class PlaytestLog {
             }
             if (!focusDimension.equals(context.dimension()) || (!focusSubject.isEmpty() && !focusSubject.equals(context.subject()))
                 || (!focusPos.isEmpty() && !focusPos.equals(context.pos()))) return;
-            if (!traceStarted) { traceStarted = true; traceStart = now; }
-            if (now - traceStart >= TRACE_WINDOW || traceRecords >= 1000) {
+            if (traceStarted && (now - traceStart >= TRACE_WINDOW || traceRecords >= 1000)) {
                 if (!traceNotice) {
                     traceNotice = true;
                     write("status", "INFO", bounded(base("logging.trace", context, "disabled", "trace_expired")));
@@ -174,18 +178,26 @@ public final class PlaytestLog {
             }
         }
         window.attempted++;
-        String key = code(category) + "." + code(event) + ":" + code(reason);
+        var key = new Reason(identifier(category), identifier(event), identifier(reason));
         if (window.reasons.containsKey(key)) window.reasons.put(key, window.reasons.get(key) + 1);
         else if (aggregationKeys() < 256) window.reasons.put(key, 1L);
         else window.overflow++;
         long delta = Math.max(0, now - refill);
         tokens = Math.min(20, tokens + delta / 500_000_000.0);
         refill = now;
-        if (tokens < 1) { window.suppressed++; return; }
+        // Keep one of the shared tokens available for matching TRACE, even if another
+        // request has already tried DEBUG on this refill. This adds no new tokens.
+        boolean reserveTrace = !trace && validFocus && available(category, "TRACE")
+            && (!traceStarted || (now - traceStart < TRACE_WINDOW && traceRecords < 1000));
+        if (tokens < (reserveTrace ? 2 : 1)) { window.suppressed++; return; }
         tokens -= 1;
-        if (trace) traceRecords++;
-        if (write(category, level, bounded(base(event, context, result, reason) + safeFields(fields)))) window.emitted++;
-        else window.suppressed++;
+        if (write(category, level, bounded(base(event, context, result, reason) + safeFields(fields)))) {
+            window.emitted++;
+            if (trace) {
+                if (!traceStarted) { traceStarted = true; traceStart = now; }
+                traceRecords++;
+            }
+        } else window.suppressed++;
     }
     /** Call on an existing tick/event boundary; does no world work and never reads native state. */
     public synchronized void summary(String side) {
@@ -206,13 +218,19 @@ public final class PlaytestLog {
         if (!available("summary", "DEBUG")) return;
         StringBuilder detail = new StringBuilder(fields("attempted", attempted, "emitted", emitted,
             "suppressed", suppressed, "overflow", overflow, "keys", reasons.size()));
+        String header = base("logging.summary", new Context(side, "", -1, "", ""), "observed", "window");
         int shown = 0; long other = 0;
-        for (Map.Entry<String, Long> entry : reasons.entrySet()) {
-            if (shown++ < 8) detail.append(fields("count." + entry.getKey(), entry.getValue()));
-            else other += entry.getValue();
+        for (var entry : reasons.entrySet()) {
+            Reason key = entry.getKey();
+            String row = fields("category." + shown, key.category(), "event." + shown, key.event(),
+                "reason." + shown, key.reason(), "count." + shown, entry.getValue());
+            if (shown < 8 && header.length() + detail.length() + row.length() <= MAX_RECORD - 40) {
+                detail.append(row);
+                shown++;
+            } else other += entry.getValue();
         }
         detail.append(fields("other_reasons", other));
-        write("summary", "DEBUG", bounded(base("logging.summary", new Context(side, "", -1, "", ""), "observed", "window") + detail));
+        write("summary", "DEBUG", bounded(header + detail));
     }
     /** Discard only the ending side's transient window, not the shared allowance or TRACE lifetime. */
     public synchronized void reset(String side) {
@@ -264,7 +282,32 @@ public final class PlaytestLog {
         }
         return out.toString();
     }
-    private static String bounded(String value) { return value.length() <= MAX_RECORD ? value : value.substring(0, MAX_RECORD - 15) + " truncated=true"; }
+    private static String identifier(String value) {
+        if (value == null) return "~null";
+        String normalized = code(value);
+        if (value.equals(normalized)) return normalized;
+        try {
+            var digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            // '~' cannot appear in an unsanitized code, so raw and lossy IDs stay distinct.
+            return normalized.substring(0, Math.min(63, normalized.length())) + "~" + HexFormat.of().formatHex(digest, 0, 16);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is required by Java", impossible);
+        }
+    }
+    private static String bounded(String value) {
+        if (value.length() <= MAX_RECORD) return value;
+        String marker = " truncated=true";
+        int end = 0;
+        boolean quoted = false, escaped = false;
+        for (int i = 0; i <= MAX_RECORD - marker.length(); i++) {
+            char ch = value.charAt(i);
+            if (escaped) escaped = false;
+            else if (ch == '\\' && quoted) escaped = true;
+            else if (ch == '"') quoted = !quoted;
+            else if (ch == ' ' && !quoted) end = i;
+        }
+        return value.substring(0, end).stripTrailing() + marker;
+    }
     private static boolean validPosition(String value) {
         String[] parts = value.split(",", -1);
         if (parts.length != 3) return false;
