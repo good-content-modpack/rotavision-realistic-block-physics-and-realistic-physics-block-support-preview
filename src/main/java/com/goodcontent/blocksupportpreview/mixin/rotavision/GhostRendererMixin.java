@@ -3,6 +3,7 @@ package com.goodcontent.blocksupportpreview.mixin.rotavision;
 import com.goodcontent.blocksupportpreview.placementpreview.SupportPreviewClient;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
@@ -19,7 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class GhostRendererMixin {
     private static final int ZERO_ROTATION_EQUIVALENT = 120;
 
-    @ModifyExpressionValue(
+    @Redirect(
             method = "onRenderLevel(Lnet/minecraftforge/client/event/RenderLevelStageEvent;)V",
             at = @At(
                     value = "INVOKE",
@@ -27,8 +28,9 @@ public abstract class GhostRendererMixin {
                     remap = false),
             require = 1,
             remap = false)
-    private static boolean betterContentFixes$previewEveryBlockItem(final boolean upstream) {
-        return true;
+    private static boolean betterContentFixes$usePackGhost(final BlockState placement) {
+        // FramedBlocks already draws its own context-sensitive ghost. Placement is unchanged.
+        return !"framedblocks".equals(BuiltInRegistries.BLOCK.getKey(placement.getBlock()).getNamespace());
     }
 
     @ModifyExpressionValue(
